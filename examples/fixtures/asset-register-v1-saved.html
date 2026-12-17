@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en-GB" data-ca-core="0.7.0">
+<html lang="en-GB" data-ca-core="0.8.0">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,7 +8,7 @@
 
  ██████  CARRYALL  ·  a single-file tool that carries its own data
  ─────────────────────────────────────────────────────────────────
- Core version: 0.7.0
+ Core version: 0.8.0
 
  WHAT THIS FILE IS
  This one HTML file is a complete app: structured data + viewer + editor.
@@ -433,7 +433,8 @@ rows, such as `{ "status": "Open" }`), and:
 column groups by month already, and `bucket: "year"` groups it by year. `chart: false`
 hides the chart, or `chart: 1` charts the second metric. `chart: "pie"` draws a pie chart of the first
 metric instead of bars, with a colour square beside each group in the table as its legend (so the
-table always shows). `showTable: false` hides the table.
+table always shows). `showTable: false` hides the table. The bar chart stops at a comfortable reading
+width; `wideChart: true` lets it fill the card.
 `sortBy: "label"` sorts groups by name.
 
 **kpi**: headline figures. Each `formula` is a table total or other document-level formula.
@@ -706,7 +707,8 @@ what to do. No em dashes, no emoji. Never rely on colour alone.
       { type: 'summary', table, groupBy, bucket?: 'month'|'year' (dates),
         metrics?: [{ label, op: 'count'|'sum'|'avg'|'min'|'max', column, format? }],
         chart?: false | metricIndex | 'pie' (first metric; the table is its
-          legend), showTable?: false, where?, sortBy?: 'label' }
+          legend), wideChart?: true (bars fill the card), showTable?: false,
+        where?, sortBy?: 'label' }
       { type: 'kpi', items: [{ label, value: api => number, format }] }
           format: number | integer | currency | percent | text | date
       { type: 'dashboard', title, blocks: [ ...kpi/summary/table/custom ] }
@@ -749,7 +751,8 @@ what to do. No em dashes, no emoji. Never rely on colour alone.
         puts the value back. Do not save from your own change handlers:
         that is what loses focus and clicks.
       api.format(t, row, key),
-      api.formatAs(type, value), api.ui.barChart([{label, value}], {format}),
+      api.formatAs(type, value), api.ui.barChart([{label, value}], {format, wide})
+        (wide: true fills the card; otherwise it stops at 48rem),
       api.ui.pieChart([{label, value}], {format, title}) (an SVG; slice i
         is api.ui.palette[i], so show a legend: a table with
         api.ui.swatch(api.ui.palette[i]) beside each name),
@@ -1327,6 +1330,7 @@ body.ca-dragging::after {
   display: grid; grid-template-columns: minmax(2.5rem, max-content) minmax(4rem, 1fr) max-content;
   gap: 0.375rem 0.625rem; align-items: center; font-size: 0.875rem; max-width: 48rem;
 }
+.ca-bars-wide { max-width: none; }
 .ca-bar-label { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 24ch; font-weight: 700; }
 .ca-bar-track { height: 0.875rem; background: var(--ca-bar-track); border-radius: 2px; overflow: hidden; }
 .ca-bar-fill { display: block; height: 100%; min-width: 3px; background: var(--ca-bar); border-radius: 2px; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
@@ -1495,7 +1499,7 @@ body.ca-dragging::after {
 (function () {
   'use strict';
 
-  const CORE_VERSION = '0.7.0';
+  const CORE_VERSION = '0.8.0';
   const FORMAT = 'carryall/1';
   const PAGE = 500;                 // rows rendered before "show more"
   const SOFT_ROWS = 5000;           // size advisory thresholds
@@ -2005,9 +2009,17 @@ body.ca-dragging::after {
       setBaseline();
     }
   }
+  // Grid cells (api.ui.input) the user has just left by pressing elsewhere save after that press's
+  // click, so the button still works. If the click changes data or redraws the page first, the
+  // cell is saved here before that happens, even if it is no longer on the page.
+  const gridPending = new Set();
+  function flushGrid() {
+    for (const save of [...gridPending]) { gridPending.delete(save); save(); }
+  }
   function mutate(fn, { withSync = false } = {}) {
     if (!S.data) throw new Error('No document is open.');
     if (S.seeding) return fn(S.data);
+    flushGrid();
     if (S.readOnly) { toast('This file is read-only.'); return; }
     if (S.batch && !withSync) { S.batch.changed = true; clearCalc(); return fn(S.data); }
     pushUndo(snapshot(withSync));
@@ -2027,6 +2039,7 @@ body.ca-dragging::after {
     if (S.batch || S.seeding) return fn(makeApi());
     if (!S.data) throw new Error('No document is open.');
     if (S.readOnly) { toast('This file is read-only.'); return; }
+    flushGrid();
     const b = S.batch = { snap: snapshot(), changed: false };
     let out;
     try { out = fn(makeApi()); }
@@ -2041,12 +2054,14 @@ body.ca-dragging::after {
     return out;
   }
   function undo() {
+    flushGrid();
     if (!S.undo.length || S.readOnly) return;
     const snap = S.undo.pop();
     if (hasSync(snap)) stampPending(); // stamps are replaced, so record pending edits first
     S.redo.push(snapshot(hasSync(snap))); restore(snap); markDirty();
   }
   function redo() {
+    flushGrid();
     if (!S.redo.length || S.readOnly) return;
     const snap = S.redo.pop();
     if (hasSync(snap)) stampPending();
@@ -4051,10 +4066,11 @@ body.ca-dragging::after {
   const UI = {
     // Horizontal bar chart built from HTML, so text stays full size in any width and prints.
     // items: [{label, value}]
-    barChart(items, { format = v => String(v), title } = {}) {
+    // wide: true lets the chart fill its card (it otherwise stops at 48rem, easier to read).
+    barChart(items, { format = v => String(v), title, wide = false } = {}) {
       const max = Math.max(0, ...items.map(i => i.value || 0)) || 1;
       if (!items.length) return h('div', { class: 'ca-bars-empty ca-muted' }, 'No data');
-      return h('div', { class: 'ca-bars', role: 'img', 'aria-label': title || 'Bar chart' }, items.map(it => {
+      return h('div', { class: wide ? 'ca-bars ca-bars-wide' : 'ca-bars', role: 'img', 'aria-label': title || 'Bar chart' }, items.map(it => {
         const label = String(it.label ?? '');
         const pct = Math.max(0, Math.min(100, 100 * (it.value || 0) / max));
         return [
@@ -4486,7 +4502,12 @@ body.ca-dragging::after {
       let out;
       try { out = onSave(value); }
       catch (e) { console.warn('[carryall] api.ui.input onSave failed', e); out = e.message || 'This value could not be saved.'; }
-      if (typeof out === 'string' && out) { setError(out); if (control.isConnected) control.focus(); return false; }
+      if (typeof out === 'string' && out) {
+        setError(out);
+        if (control.isConnected) control.focus();
+        else toast(`${col.label ? col.label + ': ' : ''}${out}`); // the cell went with a redraw, so say it here
+        return false;
+      }
       saved = value;
       setError(null);
       return true;
@@ -4510,9 +4531,15 @@ body.ca-dragging::after {
     if (control.type === 'checkbox') control.addEventListener('change', () => { if (commit() && !control.isConnected) find(focusKey)?.focus(); });
     control.addEventListener('focusout', e => {
       if (!control.isConnected || wrap.contains(e.relatedTarget)) return;
-      // Leave a press elsewhere to its click first, so a button the user pressed still works.
+      // Leave a press elsewhere to its click first, so a button the user pressed still works. If
+      // that click changes data or redraws the page, flushGrid saves this cell first.
+      const save = () => { gridPending.delete(save); commit(); };
+      gridPending.add(save);
       const later = () => setTimeout(() => {
-        if (!control.isConnected || document.activeElement === control) return;
+        if (!gridPending.has(save)) return;
+        if (!control.isConnected) { save(); return; }
+        if (document.activeElement === control) { gridPending.delete(save); return; }
+        gridPending.delete(save);
         const to = document.activeElement?.dataset?.caFocus;
         if (!commit()) return;
         if (to && document.activeElement !== find(to)) focusOn(find(to));
@@ -4580,7 +4607,7 @@ body.ca-dragging::after {
     if (pie) card.append(UI.pieChart(list.map(g => ({ label: g.label, value: g.values[0] || 0 })), { format: v => formatAs(fmts[0], v), title: view.title }));
     else if (view.chart !== false) {
       const mi = typeof view.chart === 'number' ? view.chart : 0;
-      card.append(UI.barChart(list.map(g => ({ label: g.label, value: g.values[mi] || 0 })), { format: v => formatAs(fmts[mi], v), title: view.title }));
+      card.append(UI.barChart(list.map(g => ({ label: g.label, value: g.values[mi] || 0 })), { format: v => formatAs(fmts[mi], v), title: view.title, wide: view.wideChart === true }));
     }
     if (pie || view.showTable !== false) {
       const totals = metrics.map(m => metricValue(t, rows, m));
@@ -4632,7 +4659,7 @@ body.ca-dragging::after {
   }
 
   // ── Page rendering ─────────────────────────────────────────────────────
-  function render() { withCalc(renderPage); }
+  function render() { flushGrid(); withCalc(renderPage); }
   function renderPage() {
     const root = S.root;
     if (!root) return;
@@ -5819,7 +5846,7 @@ body.ca-dragging::after {
   const ALL_COL_KEYS = [...new Set([...COL_COMMON, ...Object.values(COL_BY_TYPE).flat()])];
   const VIEW_KEYS = {
     table: ['table', 'columns', 'hiddenColumns', 'sort', 'totals', 'filters', 'where', 'add', 'readOnly', 'preset', 'search', 'open', 'quickEdit', 'inlineEdit'],
-    summary: ['table', 'groupBy', 'bucket', 'metrics', 'chart', 'showTable', 'where', 'sortBy'],
+    summary: ['table', 'groupBy', 'bucket', 'metrics', 'chart', 'wideChart', 'showTable', 'where', 'sortBy'],
     kpi: ['items'], dashboard: ['blocks'], settings: ['fields', 'intro'],
     sheet: ['table', 'fields', 'sort', 'where', 'child', 'picker'],
     matrix: ['table', 'rows', 'columns', 'metrics', 'where'],
@@ -6354,6 +6381,8 @@ body.ca-dragging::after {
             metricsOk(v.metrics, false);
             if (v.chart != null && v.chart !== false && v.chart !== 'pie' && !(Number.isInteger(v.chart) && v.chart >= 0 && v.chart < (Array.isArray(v.metrics) ? v.metrics.length : 1))) err(where, '"chart" is false, "pie" (a pie chart of the first metric), or the position of the metric to show as bars (0 for the first).');
             if (v.chart === 'pie' && v.showTable === false) warn(where, 'A pie chart uses the summary table as its legend, so the table is shown even with "showTable": false. Remove "showTable".');
+            if (v.wideChart != null && typeof v.wideChart !== 'boolean') err(where, '"wideChart" is true (the bar chart fills the card) or false.');
+            else if (v.wideChart && (v.chart === false || v.chart === 'pie')) warn(where, '"wideChart" only widens a bar chart, and this summary has none. Remove "wideChart".');
             if (v.sortBy != null && v.sortBy !== 'label') err(where, '"sortBy" can only be "label".');
             break;
           case 'kpi':

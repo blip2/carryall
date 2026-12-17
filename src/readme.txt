@@ -225,7 +225,8 @@
       { type: 'summary', table, groupBy, bucket?: 'month'|'year' (dates),
         metrics?: [{ label, op: 'count'|'sum'|'avg'|'min'|'max', column, format? }],
         chart?: false | metricIndex | 'pie' (first metric; the table is its
-          legend), showTable?: false, where?, sortBy?: 'label' }
+          legend), wideChart?: true (bars fill the card), showTable?: false,
+        where?, sortBy?: 'label' }
       { type: 'kpi', items: [{ label, value: api => number, format }] }
           format: number | integer | currency | percent | text | date
       { type: 'dashboard', title, blocks: [ ...kpi/summary/table/custom ] }
@@ -268,7 +269,8 @@
         puts the value back. Do not save from your own change handlers:
         that is what loses focus and clicks.
       api.format(t, row, key),
-      api.formatAs(type, value), api.ui.barChart([{label, value}], {format}),
+      api.formatAs(type, value), api.ui.barChart([{label, value}], {format, wide})
+        (wide: true fills the card; otherwise it stops at 48rem),
       api.ui.pieChart([{label, value}], {format, title}) (an SVG; slice i
         is api.ui.palette[i], so show a legend: a table with
         api.ui.swatch(api.ui.palette[i]) beside each name),
