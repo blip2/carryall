@@ -1,15 +1,15 @@
 /* Carryall core runtime. Do not edit inside an app file: this block is replaced
    wholesale by tools/sync-core.mjs when the core is upgraded. App code lives in
-   <script id="ca-app">. See the README comment at the top of this file. */
+   the ca-app script block. See the README comment at the top of this file. */
 (function () {
   'use strict';
 
-  const CORE_VERSION = '0.6.0';
+  const CORE_VERSION = '0.7.0';
   const FORMAT = 'carryall/1';
   const PAGE = 500;                 // rows rendered before "show more"
   const SOFT_ROWS = 5000;           // size advisory thresholds
   const SOFT_BYTES = 5 * 1024 * 1024;
-  const COLUMN_TYPES = ['text', 'longtext', 'number', 'currency', 'percent', 'date', 'boolean', 'choice', 'ref', 'computed'];
+  const COLUMN_TYPES = ['text', 'longtext', 'number', 'currency', 'percent', 'date', 'month', 'boolean', 'choice', 'ref', 'computed'];
   const NUMERIC = ['number', 'currency', 'percent'];
 
   // ── State ──────────────────────────────────────────────────────────────
@@ -38,6 +38,9 @@
     mode: null,           // 'builder' | 'preview' while the tool builder is open
     builder: null,
     calc: null,           // per-render cache of calculated values (WeakMap row -> Map)
+    memo: null,           // per-render cache for api.memo (Map key -> value)
+    memoDoc: null,        // the document those values belong to
+    batch: null,          // { snap, changed } while api.batch groups changes into one
     lastCalcError: null,
     actor: null,          // this editing session's change-stamp actor { id, n, by }
     baseline: null,       // the document as last stamped (see stampPending)
@@ -73,9 +76,17 @@
   }
   function parseDate(s) {
     if (!s) return null;
-    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
-    return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+    const m = /^(\d{4})-(\d{2})(?:-(\d{2}))?/.exec(s);
+    return m ? new Date(+m[1], +m[2] - 1, m[3] ? +m[3] : 1) : null;
   }
+  // Months are stored "YYYY-MM".
+  const isMonth = v => typeof v === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v);
+  function monthOf(iso) { return typeof iso === 'string' && /^\d{4}-\d{2}/.test(iso) ? iso.slice(0, 7) : null; }
+  function monthsBetween(a, b) {
+    const x = monthOf(a), y = monthOf(b);
+    return x && y ? (+y.slice(0, 4) - +x.slice(0, 4)) * 12 + (+y.slice(5, 7) - +x.slice(5, 7)) : null;
+  }
+  const joinAnd = list => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`);
   function daysBetween(a, b) {
     const x = parseDate(a), y = parseDate(b);
     return x && y ? Math.round((y - x) / 86400000) : null;
@@ -90,11 +101,12 @@
     d.setDate(d.getDate() + n);
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
+  // A month ("YYYY-MM") gives a month; a date gives a date.
   function addMonths(iso, n) {
     const d = parseDate(iso);
     if (!d) return null;
     d.setMonth(d.getMonth() + n);
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    return isMonth(iso) ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}` : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
   const titleCase = k => k.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, c => c.toUpperCase());
   function esc(s) {
@@ -506,11 +518,35 @@
     if (!S.data) throw new Error('No document is open.');
     if (S.seeding) return fn(S.data);
     if (S.readOnly) { toast('This file is read-only.'); return; }
-    S.undo.push(snapshot(withSync));
-    if (S.undo.length > 100) S.undo.shift();
-    S.redo = [];
+    if (S.batch && !withSync) { S.batch.changed = true; clearCalc(); return fn(S.data); }
+    pushUndo(snapshot(withSync));
     const out = fn(S.data);
     markDirty();
+    return out;
+  }
+  function pushUndo(snap) {
+    S.undo.push(snap);
+    if (S.undo.length > 100) S.undo.shift();
+    S.redo = [];
+  }
+  // api.batch: every change made inside fn is one undo step and one redraw. If fn throws, all of
+  // its changes are taken back and the error is passed on. fn must not wait (no await).
+  function batch(fn) {
+    if (typeof fn !== 'function') throw new Error('api.batch(fn) needs a function');
+    if (S.batch || S.seeding) return fn(makeApi());
+    if (!S.data) throw new Error('No document is open.');
+    if (S.readOnly) { toast('This file is read-only.'); return; }
+    const b = S.batch = { snap: snapshot(), changed: false };
+    let out;
+    try { out = fn(makeApi()); }
+    catch (e) {
+      S.batch = null;
+      if (b.changed) { restore(b.snap); clearCalc(); render(); }
+      throw e;
+    }
+    S.batch = null;
+    if (out && typeof out.then === 'function') console.warn('[carryall] api.batch(fn): fn returned a promise. Only the changes made before its first await are grouped.');
+    if (b.changed) { pushUndo(b.snap); markDirty(); }
     return out;
   }
   function undo() {
@@ -525,7 +561,7 @@
     if (hasSync(snap)) stampPending();
     S.undo.push(snapshot(hasSync(snap))); restore(snap); markDirty();
   }
-  function markDirty() { S.dirty = true; scheduleRecovery(); render(); }
+  function markDirty() { S.dirty = true; clearCalc(); scheduleRecovery(); render(); }
 
   function tableRows(t) {
     if (!S.data) return [];
@@ -546,19 +582,85 @@
       Object.assign(r, patch, { id });
     });
   }
-  function removeRow(t, id) {
-    mutate(d => { d.tables[t] = d.tables[t].filter(x => x.id !== id); });
+  // options.dependents: also delete every row that links to it, following links down, except
+  // through link columns with onDelete: 'clear', which are emptied. One undo step.
+  function removeRow(t, id, { dependents = false } = {}) {
+    if (!dependents) { mutate(d => { d.tables[t] = d.tables[t].filter(x => x.id !== id); }); return; }
+    applyDeletePlan(deletePlan(t, id, { all: true }));
   }
-  function referencesTo(t, id) {
-    let n = 0; const where = [];
-    for (const [tk, tdef] of Object.entries(S.app.tables)) {
-      for (const c of Object.values(tdef.columns)) {
-        if (c.type !== 'ref' || c.table !== t) continue;
-        const k = S.data.tables[tk].filter(r => r[c.key] === id).length;
-        if (k) { n += k; where.push(`${k} in ${tdef.label}`); }
+  // What deleting a row does to the rows that link to it, by each link column's onDelete:
+  // 'block' (the default: it cannot be deleted while they link to it), 'cascade' (they are
+  // deleted too, and so on down) or 'clear' (their link is emptied). A link in the settings is
+  // cleared or blocks; it is never deleted. all: true treats every 'block' as 'cascade'.
+  function deletePlan(t, id, { all = false } = {}) {
+    const del = new Map();     // table -> Set of ids to delete
+    const clear = [];          // [table, row id, column]; table 'settings' has row id null
+    const blocked = [];        // [table, row id]
+    const add = (tk, rid) => { (del.get(tk) || del.set(tk, new Set()).get(tk)).add(rid); };
+    const gone = (tk, rid) => !!del.get(tk)?.has(rid);
+    add(t, id);
+    const queue = [[t, id]];
+    while (queue.length) {
+      const [tt, rid] = queue.shift();
+      for (const [tk, tdef] of Object.entries(S.app.tables)) {
+        for (const c of Object.values(tdef.columns)) {
+          if (c.type !== 'ref' || c.table !== tt) continue;
+          const mode = c.onDelete === 'clear' ? 'clear' : all || c.onDelete === 'cascade' ? 'cascade' : 'block';
+          for (const r of S.data.tables[tk]) {
+            if (r[c.key] !== rid || gone(tk, r.id)) continue;
+            if (mode === 'cascade') { add(tk, r.id); queue.push([tk, r.id]); }
+            else if (mode === 'clear') clear.push([tk, r.id, c.key]);
+            else blocked.push([tk, r.id]);
+          }
+        }
+      }
+      for (const c of Object.values(S.app.settings?.columns || {})) {
+        if (c.type !== 'ref' || c.table !== tt || S.data.settings?.[c.key] !== rid) continue;
+        if (all || c.onDelete === 'clear' || c.onDelete === 'cascade') clear.push(['settings', null, c.key]);
+        else blocked.push(['settings', null]);
       }
     }
-    return { n, where };
+    // A row deleted through another link no longer blocks, and has nothing to clear.
+    const live = ([tk, rid]) => tk === 'settings' || !gone(tk, rid);
+    const count = list => {
+      const m = new Map();
+      for (const [tk] of list) m.set(tk, (m.get(tk) || 0) + 1);
+      return [...m].map(([tk, n]) => ({ table: tk, n, label: tk === 'settings' ? 'Settings' : S.app.tables[tk].label }));
+    };
+    const keep = blocked.filter(live), cleared = clear.filter(live);
+    const extra = [...del].map(([tk, ids]) => ({ table: tk, n: ids.size - (tk === t ? 1 : 0), label: S.app.tables[tk].label, singular: S.app.tables[tk].singular })).filter(x => x.n);
+    return { table: t, id, del, clear: cleared, blocked: count(keep), cleared: count(cleared), extra };
+  }
+  function applyDeletePlan(plan) {
+    mutate(d => {
+      for (const [tk, rid, key] of plan.clear) {
+        const r = tk === 'settings' ? d.settings : d.tables[tk].find(x => x.id === rid);
+        if (r) r[key] = null;
+      }
+      for (const [tk, ids] of plan.del) d.tables[tk] = d.tables[tk].filter(x => !ids.has(x.id));
+    });
+  }
+  const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+  // A link column may limit its choices: filter(candidate, row, api) in an app, a "where"
+  // formula in a definition. A filter that fails allows the row, and says so once.
+  function refAllowed(t, col, candidate, row) {
+    if (typeof col.filter !== 'function' || !candidate) return true;
+    try { return !!col.filter(candidate, row || {}, makeApi()); }
+    catch (e) {
+      const w = `${t}.${col.key} filter: ${e.message}`;
+      if (!warned.has(w)) { warned.add(w); console.warn(`[carryall] filter of ${t}.${col.key} failed`, e); }
+      return true;
+    }
+  }
+  // The rows a link can choose, as [id, label], sorted by label. The current value is kept even
+  // when the filter no longer allows it, marked "(not available)", so it is never lost unseen.
+  function refChoices(t, col, row, current) {
+    const out = [];
+    for (const r of tableRows(col.table)) {
+      const ok = refAllowed(t, col, r, row);
+      if (ok || r.id === current) out.push([r.id, displayOf(col.table, r) + (ok ? '' : ' (not available)')]);
+    }
+    return out.sort((a, b) => a[1].localeCompare(b[1]));
   }
 
   // ── Values & formatting ────────────────────────────────────────────────
@@ -567,7 +669,7 @@
     const k = JSON.stringify(opts);
     return nfCache[k] || (nfCache[k] = new Intl.NumberFormat(S.app.locale, opts));
   }
-  let dfCache;
+  let dfCache, mfCache;
   function formatAs(type, v, col = {}) {
     if (v == null || v === '' || (typeof v === 'number' && !isFinite(v))) return '';
     switch (type) {
@@ -578,7 +680,12 @@
       case 'date': {
         const d = parseDate(v);
         dfCache = dfCache || new Intl.DateTimeFormat(S.app.locale, { day: 'numeric', month: 'long', year: 'numeric' });
-        return d ? dfCache.format(d) : String(v);
+        return d ? (isMonth(v) ? formatAs('month', v) : dfCache.format(d)) : String(v);
+      }
+      case 'month': {
+        const d = parseDate(v);
+        mfCache = mfCache || new Intl.DateTimeFormat(S.app.locale, { month: 'long', year: 'numeric' });
+        return d ? mfCache.format(d) : String(v);
       }
       case 'boolean': return v ? 'Yes' : 'No';
       default: return String(v);
@@ -617,8 +724,22 @@
   }
   function withCalc(fn) {
     if (S.calc) return fn();
-    S.calc = new WeakMap();
-    try { return fn(); } finally { S.calc = null; }
+    S.calc = new WeakMap(); S.memo = new Map();
+    try { return fn(); } finally { S.calc = null; S.memo = null; }
+  }
+  // Data changed part way through a render (a view saved something): calculate afresh.
+  function clearCalc() { if (S.calc) { S.calc = new WeakMap(); S.memo = new Map(); } }
+  // api.memo: one value per key for the length of a render, shared by every calculated column
+  // and view that asks for it. Outside a render nothing is cached, so it is always current.
+  function memo(key, fn) {
+    if (typeof fn !== 'function') throw new Error('api.memo(key, fn) needs a function');
+    if (!S.memo) return fn();
+    // Values belong to one document (the self-test and combining look at others mid-render).
+    if (S.memoDoc !== S.data) { S.memo = new Map(); S.memoDoc = S.data; }
+    if (S.memo.has(key)) return S.memo.get(key);
+    const v = fn();
+    S.memo.set(key, v);
+    return v;
   }
   const rowIndex = new WeakMap();
   function rowById(t, id) {
@@ -631,7 +752,7 @@
   function displayOf(t, row) {
     if (!row) return '';
     const td = S.app.tables[t];
-    return typeof td.display === 'function' ? td.display(row) : String(rawValue(t, row, td.display) ?? '');
+    return typeof td.display === 'function' ? String(td.display(row, makeApi()) ?? '') : String(rawValue(t, row, td.display) ?? '');
   }
   function formatCell(t, row, key) {
     const col = colDef(t, key);
@@ -694,6 +815,8 @@
       count: (t, where) => tableRows(t).filter(where || (() => true)).length,
       insert: insertRow, update: updateRow, remove: removeRow,
       setSettings: patch => mutate(d => Object.assign(d.settings, patch)),
+      batch, memo,
+      copy: (text, message = 'Copied.') => copyText(text, message),
       openForm, copyValues,
       toast, h, ui: UI, util: Util,
       rerender: render,
@@ -1794,6 +1917,15 @@
         const [d, mo] = S.app.locale === 'en-US' ? [m[2], m[1]] : [m[1], m[2]];
         return `${m[3]}-${pad(+mo)}-${pad(+d)}`;
       }
+      case 'month': {
+        if (/^\d{4}-\d{2}/.test(s)) return isMonth(s.slice(0, 7)) ? s.slice(0, 7) : null;
+        let m = /^(\d{1,2})[/.-](\d{4})$/.exec(s);
+        if (m) return +m[1] >= 1 && +m[1] <= 12 ? `${m[2]}-${pad(+m[1])}` : null;
+        m = /^([a-z]+)\.?\s+(\d{4})$/i.exec(s);
+        const names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+        const k = m ? names.indexOf(m[1].slice(0, 3).toLowerCase()) : -1;
+        return k >= 0 ? `${m[2]}-${pad(k + 1)}` : null;
+      }
       case 'ref': {
         const rows = tableRows(col.table);
         const hit = rows.find(r => r.id === s) || rows.find(r => displayOf(col.table, r).toLowerCase() === s.toLowerCase());
@@ -2140,7 +2272,9 @@
 
   // The input for one column. name, when given, is the control's accessible name (a table cell
   // has no visible label); in a form, makeField labels it.
-  function fieldInput(col, value, onChange, t = null, name = null) {
+  // row, when given, is the row being edited: a link column with a filter offers only the rows
+  // that fit it. Call el.caRefresh() after the row changes to update those choices.
+  function fieldInput(col, value, onChange, t = null, name = null, row = null) {
     const set = v => onChange(v);
     const named = el => { if (name) el.setAttribute('aria-label', name); return el; };
     switch (col.type) {
@@ -2151,6 +2285,9 @@
           oninput: e => set(e.target.value === '' ? null : Number(e.target.value)) }));
       case 'date':
         return named(h('input', { class: 'ca-input', type: 'date', value: value ?? '', oninput: e => set(e.target.value || null) }));
+      case 'month':
+        return named(h('input', { class: 'ca-input', type: 'month', value: value ?? '', placeholder: 'YYYY-MM', pattern: '\\d{4}-\\d{2}',
+          oninput: e => set(isMonth(e.target.value) ? e.target.value : null) }));
       case 'boolean': {
         const box = named(h('input', { type: 'checkbox', checked: !!value, onchange: e => set(e.target.checked) }));
         return h('label', { class: 'ca-check' }, box, col.checkLabel || 'Yes');
@@ -2161,9 +2298,18 @@
           h('option', { value: '' }, emptyText),
           (col.options || []).map(o => h('option', { value: o, selected: o === value }, o))));
       case 'ref': {
-        const opts = tableRows(col.table).map(r => [r.id, displayOf(col.table, r)]).sort((a, b) => a[1].localeCompare(b[1]));
-        return named(h('select', { class: 'ca-select', onchange: e => set(e.target.value || null) },
-          h('option', { value: '' }, emptyText), opts.map(([id, label]) => h('option', { value: id, selected: id === value }, label))));
+        let cur = value ?? null, shown = null;
+        const sel = named(h('select', { class: 'ca-select', onchange: e => { cur = e.target.value || null; set(cur); } }));
+        const fill = () => {
+          const opts = refChoices(t, col, row, cur);
+          const key = JSON.stringify([cur, opts]);
+          if (key === shown) return;
+          shown = key;
+          sel.replaceChildren(h('option', { value: '' }, emptyText), ...opts.map(([id, label]) => h('option', { value: id, selected: id === cur }, label)));
+        };
+        fill();
+        if (typeof col.filter === 'function') sel.caRefresh = fill;
+        return sel;
       }
       default: {
         const input = named(h('input', { class: 'ca-input', type: 'text', value: value ?? '', maxlength: col.maxLength, oninput: e => set(e.target.value || null) }));
@@ -2183,6 +2329,11 @@
       else if (typeof v === 'number' && c.min != null && v < c.min) errs[c.key] = `${c.label} must be ${c.min} or more`;
       else if (typeof v === 'number' && c.max != null && v > c.max) errs[c.key] = `${c.label} must be ${c.max} or less`;
       else if (c.unique && v != null && t !== 'settings' && S.data.tables[t].some(r => r.id !== row.id && r[c.key] === v)) errs[c.key] = `${c.label} "${v}" is already used by another ${td.singular}`;
+      else if (c.type === 'month' && v != null && v !== '' && !isMonth(v)) errs[c.key] = `Enter the ${name} as a year and month, for example 2026-09`;
+      else if (c.type === 'ref' && v && c.filter) {
+        const target = rowById(c.table, v);
+        if (target && !refAllowed(t, c, target, row)) errs[c.key] = c.filterMessage || `${displayOf(c.table, target) || 'That choice'} cannot be chosen here. Choose another ${name}`;
+      }
     }
     if (typeof td.validate === 'function') {
       const out = td.validate(row, makeApi());
@@ -2235,6 +2386,7 @@
     const refresh = () => {
       computedEls.forEach(([el, c]) => { el.textContent = formatCell(t, draft, c.key) || emptyText; });
       conditional.forEach(([wrap, c]) => { wrap.hidden = !applies(t, draft, c); });
+      Object.values(fields).forEach(f => f.target?.caRefresh?.());
     };
     const body = h('div', { class: 'ca-form' }, Object.values(td.columns).filter(c => !c.hidden && !c.hideInForm).map(c => {
       let wrap;
@@ -2243,7 +2395,7 @@
         computedEls.push([el, c]);
         wrap = makeField(c.label + ' (calculated)', el).wrap;
       } else {
-        const input = ro ? h('div', { class: 'ca-readonly' }, formatCell(t, draft, c.key) || emptyText) : fieldInput(c, draft[c.key], v => { draft[c.key] = v; refresh(); }, t);
+        const input = ro ? h('div', { class: 'ca-readonly' }, formatCell(t, draft, c.key) || emptyText) : fieldInput(c, draft[c.key], v => { draft[c.key] = v; refresh(); }, t, null, draft);
         const f = makeField(c.label, input, { required: c.required && !ro, help: c.help });
         fields[c.key] = f;
         wrap = f.wrap;
@@ -2263,10 +2415,14 @@
       return true;
     } });
     if (existing && !ro) buttons.push({ label: 'Delete', danger: true, left: true, onClick: async () => {
-      const refs = referencesTo(t, id);
-      if (refs.n) { await alertDialog(`Can't delete this ${td.singular}`, `It is still used (${refs.where.join(', ')}). Change those first.`); return false; }
-      if (!(await confirmDialog(`Delete ${displayOf(t, existing) || 'this ' + td.singular}?`, 'It will be removed from the document. You can undo this until you close the page.', `Delete ${td.singular}`, true))) return false;
-      removeRow(t, id);
+      const plan = deletePlan(t, id);
+      if (plan.blocked.length) { await alertDialog(`Can't delete this ${td.singular}`, `It is still used (${plan.blocked.map(b => `${b.n} in ${b.label}`).join(', ')}). Change those first.`); return false; }
+      const also = [];
+      if (plan.extra.length) also.push(`This also deletes ${joinAnd(plan.extra.map(x => plural(x.n, x.singular)))} that belong to it.`);
+      if (plan.cleared.length) also.push(`Links to it are emptied (${plan.cleared.map(b => `${b.n} in ${b.label}`).join(', ')}).`);
+      const label = plan.extra.length ? `Delete ${plural(1 + plan.extra.reduce((n, x) => n + x.n, 0), 'row')}` : `Delete ${td.singular}`;
+      if (!(await confirmDialog(`Delete ${displayOf(t, existing) || 'this ' + td.singular}?`, [...also, 'You can undo this until you close the page.'].join(' '), label, true))) return false;
+      applyDeletePlan(plan);
       toast('Deleted. Undo with Ctrl+Z.');
       return true;
     } });
@@ -2456,9 +2612,10 @@
     pill(text, color) { return h('span', { class: `ca-pill${color ? ' ' + color : ''}` }, text); },
     kpi(label, value) { return h('div', { class: 'ca-kpi' }, h('div', { class: 'ca-kpi-label' }, label), h('div', { class: 'ca-kpi-value' }, value)); },
     card(title, ...kids) { return h('div', { class: 'ca-card' }, title && h('h2', title), kids); },
+    input: gridInput,
     dialog, alert: alertDialog, confirm: confirmDialog,
   };
-  const Util = { uid, clone, todayISO, parseDate, daysBetween, yearsBetween, addDays, addMonths, esc, parseCsv, cmpSemver };
+  const Util = { uid, clone, todayISO, parseDate, daysBetween, yearsBetween, addDays, addMonths, monthOf, monthsBetween, isMonth, esc, parseCsv, cmpSemver };
 
   // ── Views ──────────────────────────────────────────────────────────────
   const VIEWS = {
@@ -2541,7 +2698,7 @@
       const opts = c.type === 'choice' ? c.options.map(o => [o, o])
         : c.type === 'ref' ? tableRows(c.table).map(r => [r.id, displayOf(c.table, r)])
         : c.type === 'boolean' ? [['true', 'Yes'], ['false', 'No']]
-        : [...new Set(tableRows(t).map(r => rawValue(t, r, fk)).filter(v => v != null && v !== ''))].sort().map(v => [String(v), String(v)]);
+        : [...new Set(tableRows(t).map(r => rawValue(t, r, fk)).filter(v => v != null && v !== ''))].sort().map(v => [String(v), c.type === 'month' || c.type === 'date' ? formatAs(c.type, v) : String(v)]);
       return h('select', { class: 'ca-select', 'aria-label': `Filter by ${c.label}`, onchange: e => { vs.filters[fk] = e.target.value; vs.limit = PAGE; refresh(); } },
         h('option', { value: '' }, `Any ${c.label.toLowerCase()}`), opts.map(([v, l]) => h('option', { value: v, selected: vs.filters[fk] === v }, l)));
     });
@@ -2698,7 +2855,7 @@
   // Enter, Tab or leaving the cell saves the row through saveRow, so checks, onSave rules and
   // undo apply (one undo step per change); Escape puts the old value back. A change that breaks
   // a check keeps the cell open with the message under it.
-  const INLINE_TYPES = ['text', 'number', 'currency', 'percent', 'date', 'boolean', 'choice', 'ref'];
+  const INLINE_TYPES = ['text', 'number', 'currency', 'percent', 'date', 'month', 'boolean', 'choice', 'ref'];
   let inlineOpen = null;   // { commit, focus } for the cell being edited
   let inlineSeq = 0;
   let pointerDown = false, pointerTarget = null;
@@ -2732,7 +2889,7 @@
     const td = S.app.tables[t];
     let value = clone(row[col.key] ?? null);
     const before = [...cell.childNodes];
-    const editor = fieldInput(col, value, v => { value = v; }, t, `${col.label} of ${displayOf(t, row) || td.singular}`);
+    const editor = fieldInput(col, value, v => { value = v; }, t, `${col.label} of ${displayOf(t, row) || td.singular}`, row);
     const err = h('div', { class: 'ca-error', id: `ca-inline-err${++inlineSeq}`, 'aria-live': 'polite' });
     const box = h('div', { class: 'ca-inline-edit' }, editor, err);
     const control = () => box.querySelector('input:checked, input:not([type="radio"]), select') || box.querySelector('input');
@@ -2798,7 +2955,90 @@
     if (c && /^(text|number)$/.test(c.type)) c.select();
   }
 
+  // ── Grid input: an editable cell for custom views (api.ui.input) ───────
+  // An input that saves when the user presses Enter or Tab or moves away, and keeps the focus
+  // across the redraw the save causes. Its "key" names it, so the redrawn copy can take the
+  // focus back: make it stable and unique, for example `rate.${row.id}.grade`.
+  //   api.ui.input({ key, label, value, type, onSave: v => api.update(...) , ...column options })
+  // type is any column type that is typed in (text, number, currency, percent, date, month,
+  // boolean, choice with options, ref with table). onSave runs only when the value changed;
+  // returning a message keeps the cell open with that message. Escape puts the value back.
+  function gridInput(o = {}) {
+    if (!o.key) throw new Error('api.ui.input needs a "key": a stable name, unique on the page, such as "rate." + row.id + ".grade"');
+    if (typeof o.onSave !== 'function') throw new Error('api.ui.input needs "onSave": (value) => { ... }');
+    const { key, label, value: start, onSave, row = null, class: cls, ...rest } = o;
+    const col = { type: 'text', ...(o.column || {}), ...rest, key: String(key), label: label || o.column?.label || '' };
+    delete col.column;
+    if (col.control === 'toggle') delete col.control;
+    if (!INLINE_TYPES.includes(col.type)) throw new Error(`api.ui.input cannot edit a ${col.type} value. Use one of ${INLINE_TYPES.join(', ')}.`);
+    const focusKey = 'grid.' + key;
+    let value = clone(start ?? null), saved = value;
+    const errId = `ca-grid-err${++inlineSeq}`;
+    const err = h('div', { class: 'ca-error', id: errId, 'aria-live': 'polite' });
+    const editor = fieldInput(col, value, v => { value = v; }, null, col.label || null, row);
+    const wrap = h('span', { class: `ca-grid-input${isNumericCol(col) ? ' num' : ''}${cls ? ' ' + cls : ''}` }, editor, err);
+    const control = editor.matches('input, select, textarea') ? editor : editor.querySelector('input, select, textarea');
+    control.dataset.caFocus = focusKey;
+    control.dataset.caGrid = '';
+    if (S.readOnly) control.disabled = true;
+    const setError = msg => {
+      err.textContent = msg || '';
+      wrap.classList.toggle('invalid', !!msg);
+      if (msg) { control.setAttribute('aria-invalid', 'true'); control.setAttribute('aria-describedby', errId); }
+      else { control.removeAttribute('aria-invalid'); control.removeAttribute('aria-describedby'); }
+    };
+    const find = k => k && document.querySelector(`[data-ca-focus="${CSS.escape(k)}"]`);
+    const focusOn = el => { if (!el) return; el.focus(); if (/^(text|number)$/.test(el.type)) el.select?.(); };
+    // Returns false when onSave gave a message: the cell keeps its value and shows it.
+    const commit = () => {
+      if (sameVal(value ?? null, saved ?? null)) { setError(null); return true; }
+      let out;
+      try { out = onSave(value); }
+      catch (e) { console.warn('[carryall] api.ui.input onSave failed', e); out = e.message || 'This value could not be saved.'; }
+      if (typeof out === 'string' && out) { setError(out); if (control.isConnected) control.focus(); return false; }
+      saved = value;
+      setError(null);
+      return true;
+    };
+    const revert = () => {
+      value = saved;
+      if (control.type === 'checkbox') control.checked = !!saved;
+      else control.value = saved ?? '';
+      setError(null);
+    };
+    control.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { if (!sameVal(value ?? null, saved ?? null) || err.textContent) { e.preventDefault(); e.stopPropagation(); revert(); } return; }
+      if (e.key !== 'Enter' && e.key !== 'Tab') return;
+      if (e.key === 'Enter' && control.tagName === 'TEXTAREA') return;
+      if (e.key === 'Enter') e.preventDefault();
+      if (!commit()) { e.preventDefault(); return; }
+      // The save drew the page again: carry on from this cell's new copy, so Tab moves on from it.
+      if (!control.isConnected) focusOn(find(focusKey));
+    });
+    // A tick box saves as soon as it is ticked: the focus stays on it, so it is kept on its new copy.
+    if (control.type === 'checkbox') control.addEventListener('change', () => { if (commit() && !control.isConnected) find(focusKey)?.focus(); });
+    control.addEventListener('focusout', e => {
+      if (!control.isConnected || wrap.contains(e.relatedTarget)) return;
+      // Leave a press elsewhere to its click first, so a button the user pressed still works.
+      const later = () => setTimeout(() => {
+        if (!control.isConnected || document.activeElement === control) return;
+        const to = document.activeElement?.dataset?.caFocus;
+        if (!commit()) return;
+        if (to && document.activeElement !== find(to)) focusOn(find(to));
+      });
+      if (pointerDown) document.addEventListener('pointerup', later, { once: true });
+      else later();
+    });
+    return wrap;
+  }
+
   function groupLabel(t, row, col, bucket) {
+    if (col.type === 'month') {
+      const v = rawValue(t, row, col.key);
+      if (!v) return ['', '(no month)'];
+      if (bucket === 'year') return [v.slice(0, 4), v.slice(0, 4)];
+      return [v, formatAs('month', v)];
+    }
     if ((col.type === 'date' || (col.type === 'computed' && col.format === 'date')) && bucket) {
       const v = rawValue(t, row, col.key);
       if (!v) return ['', '(no date)'];
@@ -2840,7 +3080,7 @@
     }
     let list = [...groups.values()].map(g => ({ ...g, values: metrics.map(m => metricValue(t, g.rows, m)) }));
     if (col.type === 'choice' && !view.sortBy) list.sort((a, b) => col.options.indexOf(a.key) - col.options.indexOf(b.key));
-    else if (col.type === 'date' || col.format === 'date' || view.sortBy === 'label') list.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+    else if (col.type === 'date' || col.type === 'month' || col.format === 'date' || view.sortBy === 'label') list.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
     else list.sort((a, b) => (b.values[0] ?? 0) - (a.values[0] ?? 0));
     const fmts = metrics.map(m => metricFormat(t, m));
     const card = h('div', { class: 'ca-card' }, view.title && h('h2', view.title));
@@ -2893,7 +3133,7 @@
         const c = sd.columns[k];
         if (c.type === 'computed') return makeField(c.label + ' (calculated)', h('div', { class: 'ca-readonly' }, formatCell('settings', S.data.settings, k))).wrap;
         const input = S.readOnly ? h('div', { class: 'ca-readonly' }, formatCell('settings', S.data.settings, k) || emptyText)
-          : fieldInput(c, S.data.settings[k], v => { pending[k] = v; }, 'settings');
+          : fieldInput(c, S.data.settings[k], v => { pending[k] = v; }, 'settings', null, S.data.settings);
         const focusable = input.matches('input, select, textarea') ? input : input.querySelector('input');
         if (focusable) focusable.dataset.caFocus = 'settings.' + k;
         return makeField(c.label, input, { help: c.help }).wrap;
@@ -3127,8 +3367,14 @@
           if (c.type === 'computed') ok(`${where} fn`, typeof c.fn === 'function');
           if (c.showIf != null) ok(`${where} showIf is a function (row, api) => boolean`, typeof c.showIf === 'function');
           if (c.control != null) ok(`${where} control "toggle" is on a choice column`, c.control === 'toggle' && c.type === 'choice', String(c.control));
+          if (c.filter != null) ok(`${where} filter is a function (candidate, row, api) => boolean on a link column`, typeof c.filter === 'function' && c.type === 'ref');
+          if (c.onDelete != null) ok(`${where} onDelete is "block", "cascade" or "clear" on a link column`, ['block', 'cascade', 'clear'].includes(c.onDelete) && c.type === 'ref', String(c.onDelete));
         }
         ok(`${tk} display column`, typeof td.display === 'function' || !!td.columns[td.display], String(td.display));
+      }
+      for (const c of Object.values(app.settings?.columns || {})) {
+        if (c.type === 'ref') ok(`settings.${c.key} ref target`, !!app.tables[c.table], c.table);
+        if (c.onDelete != null) ok(`settings.${c.key} onDelete is "block" or "clear"`, ['block', 'clear'].includes(c.onDelete), String(c.onDelete));
       }
       for (let v = 2; v <= app.schemaVersion; v++) ok(`migration to v${v}`, typeof app.migrations[v] === 'function');
       const extra = Object.keys(app.migrations).map(Number).filter(v => v < 2 || v > app.schemaVersion);
@@ -3528,7 +3774,7 @@
   // ── Formula checking (against the tool's tables) ───────────────────────
   // sch: { tables: { key: { cols: { key: col } } }, settings: { key: col } }
   // sc:  { sch, table, thisTable, where, before, raw, deps }
-  const TYPE_OF = { text: 'text', longtext: 'text', choice: 'text', number: 'number', currency: 'number', percent: 'number', date: 'date', boolean: 'boolean' };
+  const TYPE_OF = { text: 'text', longtext: 'text', choice: 'text', number: 'number', currency: 'number', percent: 'number', date: 'date', month: 'text', boolean: 'boolean' };
   const FORMAT_TYPE = { number: 'number', integer: 'number', currency: 'number', percent: 'number', date: 'date', text: 'text', boolean: 'boolean' };
   function colInfo(col) {
     if (col.type === 'ref') return { type: 'ref', ref: col.table };
@@ -3615,8 +3861,9 @@
       if (!rest.length) fail(`Name a setting, for example settings.${keys[0] || 'name'}`);
       const col = sc.sch.settings[rest[0]];
       if (!col) fail(unknownMsg(`setting "${rest[0]}"`, rest[0], keys, keys.length ? '' : 'This tool has no settings. Add them to the "settings" list.'));
-      if (rest.length > 1) fail(`settings.${rest[0]} is not a link, so ".${rest[1]}" cannot follow it`);
-      return colInfo(col);
+      if (rest.length === 1) return { ...colInfo(col), text };
+      if (col.type !== 'ref') fail(`settings.${rest[0]} is not a link, so ".${rest[1]}" cannot follow it`);
+      table = col.table; parts = rest.slice(1);
     } else if (low === 'before') {
       if (!sc.before) fail('"before" only works in onSave rules, where it means the row as it was before the edit');
       if (!rest.length) fail('Name a column, for example before.status');
@@ -3636,7 +3883,7 @@
       const td = sc.sch.tables[table];
       if (key === 'id') {
         if (i < parts.length - 1) fail('"id" cannot be followed by "."');
-        return { type: 'ref', ref: table, bareId: i === 0 && low !== 'this' && low !== 'before', text };
+        return { type: 'ref', ref: table, bareId: i === 0 && low !== 'this' && low !== 'before' && low !== 'settings', text };
       }
       const col = td.cols[key];
       if (!col) {
@@ -3797,7 +4044,10 @@
       if (!parts.length) return row ? row.id ?? null : null;
     } else if (low === 'settings') {
       const s = cx.settings || (S.data ? S.data.settings : settingsDefaults());
-      return s[rest[0]] ?? null;
+      const v = s[rest[0]] ?? null;
+      if (rest.length === 1 || cx.raw) return v;
+      table = colDef('settings', rest[0])?.table; parts = rest.slice(1);
+      row = v && table ? rowById(table, v) : null;
     } else if (low === 'before') {
       row = cx.before; table = cx.table; parts = rest;
     } else {
@@ -3928,7 +4178,7 @@
   }
 
   // ── Tool definitions (JSON) ────────────────────────────────────────────
-  // A tool can be defined by JSON in <script id="ca-spec"> instead of JavaScript. This is the
+  // A tool can be defined by JSON in the ca-spec script block instead of JavaScript. This is the
   // no-code route: Copilot writes the JSON, the tool builder checks it and names every problem.
   // text -> parseLoose -> specNormalise (tidy common variations) -> specCheck -> specCompile,
   // which produces the same definition object that Carryall.app() takes.
@@ -4055,7 +4305,7 @@
     string: 'text', str: 'text', varchar: 'text', shorttext: 'text', textarea: 'longtext', multiline: 'longtext', memo: 'longtext',
     note: 'longtext', notes: 'longtext', paragraph: 'longtext', richtext: 'longtext', int: 'number', integer: 'number', float: 'number',
     decimal: 'number', double: 'number', numeric: 'number', num: 'number', money: 'currency', price: 'currency', percentage: 'percent',
-    pct: 'percent', datetime: 'date', timestamp: 'date', bool: 'boolean', checkbox: 'boolean', yesno: 'boolean', select: 'choice',
+    pct: 'percent', datetime: 'date', timestamp: 'date', yearmonth: 'month', period: 'month', bool: 'boolean', checkbox: 'boolean', yesno: 'boolean', select: 'choice',
     enum: 'choice', dropdown: 'choice', list: 'choice', option: 'choice', options: 'choice', lookup: 'ref', link: 'ref',
     reference: 'ref', relation: 'ref', foreignkey: 'ref', fk: 'ref', formula: 'computed', calculated: 'computed', calc: 'computed',
     calculation: 'computed', derived: 'computed',
@@ -4072,8 +4322,8 @@
   const COL_COMMON = ['id', 'label', 'type', 'required', 'unique', 'help', 'hidden', 'hideInForm', 'mono', 'default', 'defaultFormula', 'showIf', 'control', 'duplicate'];
   const COL_BY_TYPE = {
     text: ['maxLength', 'suggest', 'suggestFrom'], longtext: [], number: ['min', 'max', 'decimals', 'step'], currency: ['min', 'max', 'currency', 'step'],
-    percent: ['min', 'max', 'decimals', 'step'], date: [], boolean: ['checkLabel'], choice: ['options', 'colors'],
-    ref: ['table', 'display'], computed: ['formula', 'format', 'decimals', 'currency', 'colors', 'colorFormula'],
+    percent: ['min', 'max', 'decimals', 'step'], date: [], month: [], boolean: ['checkLabel'], choice: ['options', 'colors'],
+    ref: ['table', 'display', 'where', 'filterMessage', 'onDelete'], computed: ['formula', 'format', 'decimals', 'currency', 'colors', 'colorFormula'],
   };
   const ALL_COL_KEYS = [...new Set([...COL_COMMON, ...Object.values(COL_BY_TYPE).flat()])];
   const VIEW_KEYS = {
@@ -4266,7 +4516,7 @@
     const formula = (src, where, sc, label = 'a formula') => {
       if (typeof src !== 'string' || !src.trim()) { err(where, `Add ${label} as text in quotes.`); return null; }
       try { const ast = fxParse(src); return fxCheck(ast, { sch, ...sc }); }
-      catch (e) { if (!(e instanceof FxError)) throw e; err(where, `${e.message.replace(/\.?$/, '.')} Formula: ${fxWhere(src, e)}.`); return null; }
+      catch (e) { if (!(e instanceof FxError)) throw e; err(where, `${e.message.replace(/([?!])?\.?$/, (m, p) => p || '.')} Formula: ${fxWhere(src, e)}.`); return null; }
     };
     try {
       if (!isObj(spec)) { err('definition', 'A tool definition is one JSON object.'); return { problems, sch }; }
@@ -4306,7 +4556,7 @@
           err(where, c.type == null ? `Add a "type": one of ${COLUMN_TYPES.join(', ')}.` : `Unknown type "${c.type}". Use one of ${COLUMN_TYPES.join(', ')}.`);
           return false;
         }
-        if (kind === 'settings' && (c.type === 'ref' || c.type === 'computed')) err(where, 'Settings cannot be links or calculated. Use text, number, currency, percent, date, choice or boolean.');
+        if (kind === 'settings' && c.type === 'computed') err(where, 'Settings cannot be calculated. Use text, number, currency, percent, date, month, choice, boolean or a link.');
         const allowed = COL_COMMON.concat(COL_BY_TYPE[c.type]);
         for (const k of Object.keys(c)) {
           if (allowed.includes(k)) continue;
@@ -4354,17 +4604,24 @@
           if (c.format != null && !FORMATS.includes(c.format)) err(where, `Unknown format "${c.format}". Use one of ${FORMATS.join(', ')}.`);
           if (c.required || c.unique || c.default !== undefined || c.defaultFormula || c.duplicate != null) warn(where, 'Calculated columns are never typed in, so required, unique, default and duplicate are ignored.');
         }
-        if (c.type === 'ref') refChecks.push([c, where]);
+        if (c.type === 'ref') {
+          refChecks.push([c, where]);
+          if (c.onDelete != null && !['block', 'cascade', 'clear'].includes(c.onDelete)) err(where, `"onDelete" is "block" (the default: a row cannot be deleted while this links to it), "cascade" (delete the rows that link to it too) or "clear" (empty this link), not "${c.onDelete}".`);
+          else if (kind === 'settings' && c.onDelete === 'cascade') err(where, 'A setting is never deleted, so "onDelete" can only be "block" or "clear" here.');
+          if (c.filterMessage != null && (typeof c.filterMessage !== 'string' || !c.filterMessage.trim())) err(where, '"filterMessage" is the message shown when the chosen row does not fit "where", as text.');
+          if (c.filterMessage != null && c.where == null) warn(where, '"filterMessage" is only shown when a "where" formula rules out the chosen row. Add "where", or remove "filterMessage".');
+        }
         if (c.default !== undefined && c.default !== null && c.type !== 'computed') {
           const d = c.default;
           const bad = NUMERIC.includes(c.type) ? typeof d !== 'number'
             : c.type === 'date' ? !isIsoDate(d)
+            : c.type === 'month' ? !isMonth(d)
             : c.type === 'boolean' ? typeof d !== 'boolean'
             : c.type === 'choice' ? !(Array.isArray(c.options) && c.options.includes(d))
             : typeof d !== 'string';
           if (bad) {
             if (typeof d === 'string' && /\(\s*\)|^[A-Z]+\(/.test(d)) err(where, `Use "defaultFormula" for a calculated default, for example "defaultFormula": "${d}".`);
-            else err(where, c.type === 'choice' ? `The default "${d}" is not one of the options.` : c.type === 'date' ? 'A date default must be written "YYYY-MM-DD". For today\'s date use "defaultFormula": "TODAY()".' : `The default does not suit a ${c.type} column.`);
+            else err(where, c.type === 'choice' ? `The default "${d}" is not one of the options.` : c.type === 'month' ? 'A month default must be written "YYYY-MM", for example "2026-09".' : c.type === 'date' ? 'A date default must be written "YYYY-MM-DD". For today\'s date use "defaultFormula": "TODAY()".' : `The default does not suit a ${c.type} column.`);
           }
         }
         return ok;
@@ -4463,6 +4720,7 @@
           if (c.defaultFormula != null) formula(c.defaultFormula, `${where} › column "${c.id}" › defaultFormula`, {}, 'a default formula');
           if (c.colorFormula != null) formula(c.colorFormula, `${where} › column "${c.id}" › colorFormula`, rowSc);
           if (c.showIf != null && c.type !== 'computed') formula(c.showIf, `${where} › column "${c.id}" › showIf`, rowSc, 'a "showIf" formula, true when the field applies');
+          if (c.type === 'ref' && c.where != null && sch.tables[c.table]) formula(c.where, `${where} › column "${c.id}" › where`, { table: c.table, thisTable: td.id, where: true }, `a "where" formula, true for the ${c.table} rows that can be chosen`);
         }
         if (t.display != null) {
           if (typeof t.display !== 'string' || !td.cols[t.display]) err(where, typeof t.display === 'string' && /[\s&(+'"]/.test(t.display) ? `"display" names one column. For a formula use "displayFormula": "${t.display}".` : unknownMsg(`display column "${t.display}"`, String(t.display), Object.keys(td.cols)));
@@ -4492,7 +4750,10 @@
           });
         }
       }
-      for (const [k, c] of Object.entries(sch.settings)) if (c.defaultFormula != null) formula(c.defaultFormula, `setting "${k}" › defaultFormula`, {}, 'a default formula');
+      for (const [k, c] of Object.entries(sch.settings)) {
+        if (c.defaultFormula != null) formula(c.defaultFormula, `setting "${k}" › defaultFormula`, {}, 'a default formula');
+        if (c.type === 'ref' && c.where != null && sch.tables[c.table]) formula(c.where, `setting "${k}" › where`, { table: c.table, where: true }, `a "where" formula, true for the ${c.table} rows that can be chosen`);
+      }
 
       // Views
       const isNum = info => ['number', 'any'].includes(info.type);
@@ -4596,7 +4857,8 @@
             if (colOk(v.groupBy, '"groupBy" (the column to group by)') && v.bucket != null) {
               const info = colInfo(td.cols[v.groupBy]);
               if (!['month', 'year'].includes(v.bucket)) err(where, '"bucket" must be "month" or "year".');
-              else if (info.type !== 'date') err(where, '"bucket" only works when grouping by a date column.');
+              else if (td.cols[v.groupBy].type === 'month') { if (v.bucket === 'month') warn(where, 'A month column is already grouped by month, so "bucket": "month" is not needed. Use "year" to group by year.'); }
+              else if (info.type !== 'date') err(where, '"bucket" only works when grouping by a date or month column.');
             }
             metricsOk(v.metrics, false);
             if (v.chart != null && v.chart !== false && v.chart !== 'pie' && !(Number.isInteger(v.chart) && v.chart >= 0 && v.chart < (Array.isArray(v.metrics) ? v.metrics.length : 1))) err(where, '"chart" is false, "pie" (a pie chart of the first metric), or the position of the metric to show as bars (0 for the first).');
@@ -4662,6 +4924,7 @@
           case 'number': case 'currency': case 'percent':
             if (typeof v !== 'number') err(where, `"${k}" must be a number without quotes or units, for example 12.5.`); break;
           case 'date': if (!isIsoDate(v)) err(where, `"${k}" must be a date written "YYYY-MM-DD", for example "2026-09-01".`); break;
+          case 'month': if (!isMonth(v)) err(where, `"${k}" must be a month written "YYYY-MM", for example "2026-09".`); break;
           case 'boolean': if (typeof v !== 'boolean') err(where, `"${k}" must be true or false, without quotes.`); break;
           case 'choice': if (!Array.isArray(col.options) || !col.options.includes(v)) err(where, `"${v}" is not one of the options for "${k}"${Array.isArray(col.options) ? `: ${col.options.join(', ')}` : ''}.`); break;
           case 'ref':
@@ -4814,7 +5077,11 @@
     const rowCx = (table, row, extra) => ({ table, row, thisTable: table, thisRow: row, ...extra });
     const fmtOf = t => ({ number: 'number', date: 'date', boolean: 'boolean', text: 'text' }[t]);
     const colOut = (c, tk) => {
-      const { id, formula, defaultFormula, colorFormula, showIf, ...out } = c;
+      const { id, formula, defaultFormula, colorFormula, showIf, where, ...out } = c;
+      if (c.type === 'ref' && where) {
+        const wast = fx(where, { table: c.table, thisTable: tk || undefined, where: true });
+        out.filter = (cand, row) => fxTruthy(fxEval(wast, { table: c.table, row: cand, thisTable: tk, thisRow: row }));
+      }
       if (showIf && tk && c.type !== 'computed') {
         const sast = fx(showIf, { table: tk, thisTable: tk });
         out.showIf = row => fxTruthy(fxEval(sast, rowCx(tk, row)));
@@ -5194,13 +5461,15 @@
     toast(`Downloaded ${toolFileName(spec)}. Open it in Edge or Chrome and choose Start new.`);
   }
   async function copyText(text, what = 'Copied') {
-    try { await navigator.clipboard.writeText(text); toast(what); return; } catch { /* fall back below */ }
+    text = String(text ?? '');
+    try { await navigator.clipboard.writeText(text); if (what) toast(what); return true; } catch { /* fall back below */ }
     const t = h('textarea', { value: text, style: { position: 'fixed', top: '0', opacity: '0' } });
     document.body.append(t); t.select();
     let ok = false;
     try { ok = document.execCommand('copy'); } catch { /* ignore */ }
     t.remove();
-    toast(ok ? what : 'Copy was blocked. Select the text and copy it yourself.');
+    if (ok ? what : true) toast(ok ? what : 'Copy was blocked. Select the text and copy it yourself.');
+    return ok;
   }
   function problemsForCopilot(problems) {
     const errs = problems.filter(p => p.level === 'error'), tips = problems.filter(p => p.level === 'warning');
