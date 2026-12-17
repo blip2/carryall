@@ -339,7 +339,8 @@ rows, such as `{ "status": "Open" }`), and:
 column groups by month already, and `bucket: "year"` groups it by year. `chart: false`
 hides the chart, or `chart: 1` charts the second metric. `chart: "pie"` draws a pie chart of the first
 metric instead of bars, with a colour square beside each group in the table as its legend (so the
-table always shows). `showTable: false` hides the table.
+table always shows). `showTable: false` hides the table. The bar chart stops at a comfortable reading
+width; `wideChart: true` lets it fill the card.
 `sortBy: "label"` sorts groups by name.
 
 **kpi**: headline figures. Each `formula` is a table total or other document-level formula.

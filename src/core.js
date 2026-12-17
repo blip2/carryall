@@ -4,7 +4,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '0.7.0';
+  const CORE_VERSION = '0.8.0';
   const FORMAT = 'carryall/1';
   const PAGE = 500;                 // rows rendered before "show more"
   const SOFT_ROWS = 5000;           // size advisory thresholds
@@ -514,9 +514,17 @@
       setBaseline();
     }
   }
+  // Grid cells (api.ui.input) the user has just left by pressing elsewhere save after that press's
+  // click, so the button still works. If the click changes data or redraws the page first, the
+  // cell is saved here before that happens, even if it is no longer on the page.
+  const gridPending = new Set();
+  function flushGrid() {
+    for (const save of [...gridPending]) { gridPending.delete(save); save(); }
+  }
   function mutate(fn, { withSync = false } = {}) {
     if (!S.data) throw new Error('No document is open.');
     if (S.seeding) return fn(S.data);
+    flushGrid();
     if (S.readOnly) { toast('This file is read-only.'); return; }
     if (S.batch && !withSync) { S.batch.changed = true; clearCalc(); return fn(S.data); }
     pushUndo(snapshot(withSync));
@@ -536,6 +544,7 @@
     if (S.batch || S.seeding) return fn(makeApi());
     if (!S.data) throw new Error('No document is open.');
     if (S.readOnly) { toast('This file is read-only.'); return; }
+    flushGrid();
     const b = S.batch = { snap: snapshot(), changed: false };
     let out;
     try { out = fn(makeApi()); }
@@ -550,12 +559,14 @@
     return out;
   }
   function undo() {
+    flushGrid();
     if (!S.undo.length || S.readOnly) return;
     const snap = S.undo.pop();
     if (hasSync(snap)) stampPending(); // stamps are replaced, so record pending edits first
     S.redo.push(snapshot(hasSync(snap))); restore(snap); markDirty();
   }
   function redo() {
+    flushGrid();
     if (!S.redo.length || S.readOnly) return;
     const snap = S.redo.pop();
     if (hasSync(snap)) stampPending();
@@ -2560,10 +2571,11 @@
   const UI = {
     // Horizontal bar chart built from HTML, so text stays full size in any width and prints.
     // items: [{label, value}]
-    barChart(items, { format = v => String(v), title } = {}) {
+    // wide: true lets the chart fill its card (it otherwise stops at 48rem, easier to read).
+    barChart(items, { format = v => String(v), title, wide = false } = {}) {
       const max = Math.max(0, ...items.map(i => i.value || 0)) || 1;
       if (!items.length) return h('div', { class: 'ca-bars-empty ca-muted' }, 'No data');
-      return h('div', { class: 'ca-bars', role: 'img', 'aria-label': title || 'Bar chart' }, items.map(it => {
+      return h('div', { class: wide ? 'ca-bars ca-bars-wide' : 'ca-bars', role: 'img', 'aria-label': title || 'Bar chart' }, items.map(it => {
         const label = String(it.label ?? '');
         const pct = Math.max(0, Math.min(100, 100 * (it.value || 0) / max));
         return [
@@ -2995,7 +3007,12 @@
       let out;
       try { out = onSave(value); }
       catch (e) { console.warn('[carryall] api.ui.input onSave failed', e); out = e.message || 'This value could not be saved.'; }
-      if (typeof out === 'string' && out) { setError(out); if (control.isConnected) control.focus(); return false; }
+      if (typeof out === 'string' && out) {
+        setError(out);
+        if (control.isConnected) control.focus();
+        else toast(`${col.label ? col.label + ': ' : ''}${out}`); // the cell went with a redraw, so say it here
+        return false;
+      }
       saved = value;
       setError(null);
       return true;
@@ -3019,9 +3036,15 @@
     if (control.type === 'checkbox') control.addEventListener('change', () => { if (commit() && !control.isConnected) find(focusKey)?.focus(); });
     control.addEventListener('focusout', e => {
       if (!control.isConnected || wrap.contains(e.relatedTarget)) return;
-      // Leave a press elsewhere to its click first, so a button the user pressed still works.
+      // Leave a press elsewhere to its click first, so a button the user pressed still works. If
+      // that click changes data or redraws the page, flushGrid saves this cell first.
+      const save = () => { gridPending.delete(save); commit(); };
+      gridPending.add(save);
       const later = () => setTimeout(() => {
-        if (!control.isConnected || document.activeElement === control) return;
+        if (!gridPending.has(save)) return;
+        if (!control.isConnected) { save(); return; }
+        if (document.activeElement === control) { gridPending.delete(save); return; }
+        gridPending.delete(save);
         const to = document.activeElement?.dataset?.caFocus;
         if (!commit()) return;
         if (to && document.activeElement !== find(to)) focusOn(find(to));
@@ -3089,7 +3112,7 @@
     if (pie) card.append(UI.pieChart(list.map(g => ({ label: g.label, value: g.values[0] || 0 })), { format: v => formatAs(fmts[0], v), title: view.title }));
     else if (view.chart !== false) {
       const mi = typeof view.chart === 'number' ? view.chart : 0;
-      card.append(UI.barChart(list.map(g => ({ label: g.label, value: g.values[mi] || 0 })), { format: v => formatAs(fmts[mi], v), title: view.title }));
+      card.append(UI.barChart(list.map(g => ({ label: g.label, value: g.values[mi] || 0 })), { format: v => formatAs(fmts[mi], v), title: view.title, wide: view.wideChart === true }));
     }
     if (pie || view.showTable !== false) {
       const totals = metrics.map(m => metricValue(t, rows, m));
@@ -3141,7 +3164,7 @@
   }
 
   // ── Page rendering ─────────────────────────────────────────────────────
-  function render() { withCalc(renderPage); }
+  function render() { flushGrid(); withCalc(renderPage); }
   function renderPage() {
     const root = S.root;
     if (!root) return;
@@ -4328,7 +4351,7 @@
   const ALL_COL_KEYS = [...new Set([...COL_COMMON, ...Object.values(COL_BY_TYPE).flat()])];
   const VIEW_KEYS = {
     table: ['table', 'columns', 'hiddenColumns', 'sort', 'totals', 'filters', 'where', 'add', 'readOnly', 'preset', 'search', 'open', 'quickEdit', 'inlineEdit'],
-    summary: ['table', 'groupBy', 'bucket', 'metrics', 'chart', 'showTable', 'where', 'sortBy'],
+    summary: ['table', 'groupBy', 'bucket', 'metrics', 'chart', 'wideChart', 'showTable', 'where', 'sortBy'],
     kpi: ['items'], dashboard: ['blocks'], settings: ['fields', 'intro'],
     sheet: ['table', 'fields', 'sort', 'where', 'child', 'picker'],
     matrix: ['table', 'rows', 'columns', 'metrics', 'where'],
@@ -4863,6 +4886,8 @@
             metricsOk(v.metrics, false);
             if (v.chart != null && v.chart !== false && v.chart !== 'pie' && !(Number.isInteger(v.chart) && v.chart >= 0 && v.chart < (Array.isArray(v.metrics) ? v.metrics.length : 1))) err(where, '"chart" is false, "pie" (a pie chart of the first metric), or the position of the metric to show as bars (0 for the first).');
             if (v.chart === 'pie' && v.showTable === false) warn(where, 'A pie chart uses the summary table as its legend, so the table is shown even with "showTable": false. Remove "showTable".');
+            if (v.wideChart != null && typeof v.wideChart !== 'boolean') err(where, '"wideChart" is true (the bar chart fills the card) or false.');
+            else if (v.wideChart && (v.chart === false || v.chart === 'pie')) warn(where, '"wideChart" only widens a bar chart, and this summary has none. Remove "wideChart".');
             if (v.sortBy != null && v.sortBy !== 'label') err(where, '"sortBy" can only be "label".');
             break;
           case 'kpi':

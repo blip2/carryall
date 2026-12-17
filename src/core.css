@@ -393,6 +393,7 @@ body.ca-dragging::after {
   display: grid; grid-template-columns: minmax(2.5rem, max-content) minmax(4rem, 1fr) max-content;
   gap: 0.375rem 0.625rem; align-items: center; font-size: 0.875rem; max-width: 48rem;
 }
+.ca-bars-wide { max-width: none; }
 .ca-bar-label { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 24ch; font-weight: 700; }
 .ca-bar-track { height: 0.875rem; background: var(--ca-bar-track); border-radius: 2px; overflow: hidden; }
 .ca-bar-fill { display: block; height: 100%; min-width: 3px; background: var(--ca-bar); border-radius: 2px; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
