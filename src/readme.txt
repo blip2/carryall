@@ -16,24 +16,31 @@
  offering to send its data to the home copy, which upgrades (migrates) the
  data to the latest schema. Saved copies stay usable offline regardless.
 
- WHERE THINGS ARE IN THIS FILE (all ids start with "ca-")
-   <script id="ca-data" type="application/json">   THE DATA. Plain JSON, one
+ WHERE THINGS ARE IN THIS FILE
+ Each part is an element whose id starts "ca-". They are named below as
+ script#ca-app (the script element with id ca-app) and so on; this comment
+ never writes them as tags, so a script that looks for the real tag text
+ finds the real block, not this description.
+   script#ca-data      THE DATA (type application/json). Plain JSON, one
         row per line. "null" in a blank tool. Readable in any text editor.
-   <script id="ca-spec" type="application/json">   THE TOOL DEFINITION: the
+   script#ca-spec      THE TOOL DEFINITION (type application/json): the
         tables, columns, formulas and views, as JSON. "null" in the blank
         template, which then opens the tool builder. See the reference below.
-   <style id="ca-core-css">    framework styles       (do not edit, see below)
-   <style id="ca-app-css">     app styles             (edit freely)
-   <div id="ca-root">          UI renders here; emptied when saving
-   <noscript id="ca-snapshot"> static HTML tables of the data, rewritten on
+   style#ca-core-css   framework styles       (do not edit, see below)
+   style#ca-app-css    app styles             (edit freely)
+   div#ca-root         UI renders here; emptied when saving
+   noscript#ca-snapshot  static HTML tables of the data, rewritten on
         every save, for readers with JavaScript disabled
-   <script id="ca-vendor-*">   optional inlined libraries (one per block)
-   <script id="ca-core">       the Carryall runtime   (do not edit, see below)
-   <script id="ca-plugin-*">   optional plugins
-   <script id="ca-app">        optional JavaScript: a tool written in code
+   script#ca-vendor-*  optional inlined libraries (one per block)
+   script#ca-core      the Carryall runtime   (do not edit, see below)
+   script#ca-plugin-*  optional plugins
+   script#ca-app       optional JavaScript: a tool written in code
         instead of JSON (see JAVASCRIPT APPS), or plugin registrations.
+ Each block starts on a line of its own, so to find one in the file text,
+ match its opening tag at the start of a line (in a regular expression,
+ ^ with the m flag); no line of this comment starts with "<".
 
- RULE: every <script>, <style> or <noscript> you add MUST have an id starting
+ RULE: every script, style or noscript element you add MUST have an id starting
  "ca-". Saving rebuilds the file from these blocks and drops anything else.
  The core blocks and this README are replaced by tools/sync-core.mjs when the
  core is upgraded, so never hand-edit them inside an app file.
@@ -42,11 +49,11 @@
  HOW TO BUILD A NEW TOOL (instructions for people and LLMs)
  ════════════════════════════════════════════════════════════════
  A tool is defined in one of two ways:
-   * a TOOL DEFINITION: JSON in <script id="ca-spec">, described in the
+   * a TOOL DEFINITION: JSON in script#ca-spec, described in the
      reference below. Every part of it is checked and each problem is
      explained. Use it whenever the whole tool fits: lists of records,
      links, formulas, and the built-in views.
-   * a JAVASCRIPT APP: Carryall.app({...}) in <script id="ca-app">, with
+   * a JAVASCRIPT APP: Carryall.app({...}) in script#ca-app, with
      #ca-spec left null. Use it for complex tools: custom screens (a
      timeline, calendar or board), calculations that need loops, running
      totals or text matching, or actions that change many rows at once.
@@ -67,11 +74,11 @@
  4. Preview the tool, then Download it: a finished tool file with no data.
  5. To change a tool, open it and choose More, Change this tool.
  6. Release: increase version, and host the downloaded file as the home copy.
-    The home copy is simply the tool file with <script id="ca-data"> null.
+    The home copy is simply the tool file with script#ca-data null.
 
  An LLM editing a file directly (for example in VS Code) edits only
- <script id="ca-spec"> or <script id="ca-app"> (and optionally
- <style id="ca-app-css">), then checks it with tools/check.mjs from the
+ script#ca-spec or script#ca-app (and optionally
+ style#ca-app-css), then checks it with tools/check.mjs from the
  Carryall repository (see AGENTS.md), or opens the file with ?selftest on
  the URL to run the self-test.
 
@@ -87,8 +94,8 @@
  JavaScript instead, which allows custom views and logic in code. Use the
  built-in view types wherever they fit. A tool that fits a definition
  should use one: it is fully checked and anyone can change it in the tool
- builder. A JavaScript app leaves <script id="ca-spec"> null.
- J1. Call Carryall.app({...}) once in <script id="ca-app">, with:
+ builder. A JavaScript app leaves script#ca-spec null.
+ J1. Call Carryall.app({...}) once in script#ca-app, with:
       id             stable kebab-case id. NEVER change it after release:
                      files are matched to tools by this id.
       name           display name
@@ -116,7 +123,10 @@
       tables         see J2
       settings       optional single record of document-wide values: same
                      shape as a table ({ columns: {...} }). Stored in
-                     data.settings. Edited with a "settings" view.
+                     data.settings. Edited with a "settings" view. A
+                     setting may be a ref (a link to a row, such as a
+                     default rate card): deleting that row is blocked, or
+                     clears the setting with onDelete: 'clear'.
       views          see J3 (defaults to one table view per table)
       migrations     see J4
       fixtures       see J5
@@ -125,7 +135,7 @@
       tables: {
         assets: {
           label: 'Assets', singular: 'asset',
-          display: 'name',        // column (or fn(row)) used when referenced
+          display: 'name',        // column, or fn(row, api), used when referenced
           validate: (row, api) => ({ field: 'message' }),  // optional; a
                   // plain string is shown as a message for the whole form
           onSave: (row, before, api) => { row.closed = ... },  // optional:
@@ -138,15 +148,20 @@
             qty:    { type: 'number', decimals: 0, default: 1 },
             rate:   { type: 'percent' },        // stored as 15 meaning 15%
             bought: { type: 'date', default: api => api.today },  // "YYYY-MM-DD"
+            period: { type: 'month' },            // "YYYY-MM", shown "September 2026"
             active: { type: 'boolean', default: true },
             status: { type: 'choice', options: ['Open', 'Closed'],
                       colors: { Open: 'green', Closed: 'grey' } },
             site:   { type: 'ref', table: 'sites' },   // stores the row id;
                     // display: 'code' shows one field of the linked row in tables
+            grade:  { type: 'ref', table: 'grades',     // only some rows fit:
+                      filter: (grade, row, api) => grade.rateCard === row.rateCard,
+                      filterMessage: 'Choose a grade on this rate card',
+                      onDelete: 'cascade' },  // or 'clear' or 'block' (default)
             total:  { type: 'computed', format: 'currency',
                       fn: (row, api) => (row.cost || 0) * (row.qty || 0) },
           } } }
-    Column types: text longtext number currency percent date boolean
+    Column types: text longtext number currency percent date month boolean
       choice ref computed.
     Common column options: label, required, default (value or fn(api)),
       help, hidden (never shown), hideInForm, min, max, decimals, unique,
@@ -161,6 +176,22 @@
       and not range-checked. Its value is kept (onSave may clear it).
     Choice columns with two to four options: control: 'toggle' shows them as
       a row of buttons instead of a drop-down.
+    Link (ref) columns:
+      filter: (candidate, row, api) => boolean limits the rows that can be
+        chosen, by the other values of the row being edited. The form and
+        inline edits offer only those rows (the form updates them as other
+        fields change), and saving a row whose link does not fit fails with
+        filterMessage. A link that no longer fits is kept and shown as
+        "(not available)" until it is changed, so nothing is lost unseen.
+      onDelete: what deleting a linked row does to the rows that link to it.
+        'block' (default): it cannot be deleted while they do. 'cascade':
+        they are deleted with it, and so on down. 'clear': their link is
+        emptied. The form's Delete button says how many rows go with it, and
+        it is one change to undo.
+    Month columns store "YYYY-MM" and are edited with a month picker. They
+      sort and group in order; api.util.addMonths('2026-09', 1) gives
+      '2026-10', monthsBetween(a, b) counts months, monthOf(date) gives a
+      date's month.
     Duplicate: the form of an existing row has a Duplicate button that opens
       a new row filled in from it (nothing is saved until it is added).
       Values are copied except unique columns, columns whose default is a
@@ -210,7 +241,32 @@
       XSS-safe (children become text). NEVER use innerHTML with data.
     Useful api members in views: api.doc, api.settings, api.rows(t),
       api.insert(t, row) / api.update(t, id, patch) / api.remove(t, id),
+      api.remove(t, id, { dependents: true }) (also deletes every row that
+        links to it, following links down, except links with onDelete:
+        'clear', which are emptied),
       api.setSettings(patch), api.openForm(t, id?, preset?), api.copyValues(t, id),
+      api.batch(api => { ... }) groups every change made inside it into
+        one undo step and one redraw (pasting many rates, reordering).
+        If it throws, all its changes are taken back. Do not await inside.
+      api.memo(key, () => value) calculates a value once per redraw and
+        shares it, for example one model used by several calculated
+        columns: api.memo('plan', () => buildPlan(api)). Outside a redraw
+        it is not cached. The key must name everything the value depends
+        on that is not in the data.
+      api.copy(text, message?) copies text to the clipboard (with a fallback
+        for browsers that block it) and shows message; resolves true if it
+        worked.
+      api.ui.input({ key, label, value, type, onSave, ...column options })
+        an editable cell for custom views, such as a grid of rates. It
+        saves when the user presses Enter or Tab or moves away, then keeps
+        the focus on the same cell (or moves on with Tab) across the redraw,
+        and a click elsewhere still works. key must be stable and unique on
+        the page, such as 'rate.' + row.id + '.' + month. type is text,
+        number, currency, percent, date, month, boolean, choice (options)
+        or ref (table, filter, row). onSave(value) runs only when the value
+        changed; return a message to keep the cell open with it. Escape
+        puts the value back. Do not save from your own change handlers:
+        that is what loses focus and clicks.
       api.format(t, row, key),
       api.formatAs(type, value), api.ui.barChart([{label, value}], {format}),
       api.ui.pieChart([{label, value}], {format, title}) (an SVG; slice i
@@ -275,7 +331,7 @@
    revision or null) and api.user. Change them with api.setProperties().
    meta.revision is different: it simply counts downloads/saves.
 
- DATA ENVELOPE (what <script id="ca-data"> holds)
+ DATA ENVELOPE (what script#ca-data holds)
    { "format": "carryall/1",
      "app":  { "id", "version", "schemaVersion" },   written on save
      "meta": { "docId", "revision" (save count), "created", "savedAt",
@@ -290,8 +346,8 @@
 
  PLUGINS AND LIBRARIES
    Add a library by pasting its minified source into its own
-   <script id="ca-vendor-NAME"> with a comment giving version and licence.
-   Register extra view types from a <script id="ca-plugin-NAME">:
+   script#ca-vendor-NAME with a comment giving version and licence.
+   Register extra view types from a script#ca-plugin-NAME:
      Carryall.plugin({ name, version, setup(api) {},
        views: { myview: (el, view, api) => { ... } } });
    Suggested: Chart.js (charts), uPlot (fast time series), Papa Parse
